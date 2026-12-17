@@ -44,7 +44,9 @@ class HuangguoVIPApp extends StatelessWidget {
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.amber),
         useMaterial3: true,
-        brightness: Brightness.dark,
+        // 必须是亮色主题：这个 App 的背景本身是米白，配深色主题会让默认文字变白，
+        // 首页剧名、详情页标题/简介/集数全部看不见。
+        brightness: Brightness.light,
       ),
       home: const HomePage(),
     );
@@ -392,49 +394,57 @@ class _DetailPageState extends State<DetailPage> {
     setState(() => _loading = true);
 
     try {
+      // 详情改用站点的 JSON 接口 /api/videos/<id>：
+      // 网页 HTML 里的 videoInitialData 匿名字段不全（epPlaySrcs 恒为空），
+      // 这个接口能一次拿到标题、简介、标签、评分、完结状态和全部集号。
       final response = await http.get(
-        Uri.parse('$kActiveApiBase/video/${widget.dramaId}/'),
+        Uri.parse('$kActiveApiBase/api/videos/${widget.dramaId}'),
         headers: {
           'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15',
+          'Accept': 'application/json',
         },
       ).timeout(const Duration(seconds: 10));
 
-      if (response.statusCode == 200) {
-        final html = response.body;
-        final match = RegExp(r'<script[^>]*id="videoInitialData"[^>]*>(.*?)</script>')
-            .firstMatch(html);
-        if (match != null) {
-          final jsonStr = match.group(1)!;
-          final data = json.decode(jsonStr);
-          final tracking = data['tracking'] as Map<String, dynamic>?;
-          final totalEp = tracking?['total_episode'] ?? 1;
-          final epPlaySrcs = data['epPlaySrcs'] as Map<String, dynamic>?;
-          final availableEps = epPlaySrcs?.keys.length ?? 0;
-          final isFinished = availableEps >= totalEp || data['is_finished'] == true;
+      if (response.statusCode != 200) {
+        throw Exception('HTTP ${response.statusCode}');
+      }
 
-          setState(() {
-            _drama = {
-              'id': widget.dramaId,
-              'title': data['title'] ?? '',
-              'cover': data['posterSrc'] ?? '',
-              'desc': data['description'] ?? '',
-              'tags': data['tags'] ?? [],
-              'totalEpisodes': totalEp,
-              'availableEpisodes': availableEps,
-              'isFinished': isFinished,
-              'epPlaySrcs': epPlaySrcs ?? {},
-              'score': data['score'] ?? 0,
-            };
-            _episodes = (epPlaySrcs?.keys ?? [])
-                .map((e) => int.parse(e.toString()))
-                .toList()
-              ..sort();
-            _loading = false;
-          });
+      final decoded = json.decode(response.body);
+      final Map<String, dynamic> data = decoded is Map && decoded['data'] is Map
+          ? decoded['data'] as Map<String, dynamic>
+          : decoded as Map<String, dynamic>;
+
+      final List<dynamic> epsRaw = (data['episodes'] as List<dynamic>?) ?? <dynamic>[];
+      final List<int> episodes = <int>[];
+      for (final e in epsRaw) {
+        if (e is Map) {
+          final n = e['ep_num'] ?? e['episode'] ?? e['ep'];
+          final parsed = n == null ? null : int.tryParse(n.toString());
+          if (parsed != null) episodes.add(parsed);
         }
       }
+      episodes.sort();
+
+      setState(() {
+        _drama = {
+          'id': widget.dramaId,
+          'title': data['title'] ?? '',
+          'cover': data['cover'] ?? '',
+          'desc': data['description'] ?? '',
+          'tags': data['tags'] ?? <dynamic>[],
+          'totalEpisodes': data['total_episodes'] ?? data['episode_count'] ?? episodes.length,
+          'availableEpisodes': episodes.length,
+          'isFinished': data['is_finished'] == true,
+          // 匿名接口不下发播放地址，这里刻意留空，由 UI 给提示而不是崩溃。
+          'epPlaySrcs': <String, dynamic>{},
+          'score': data['score'] ?? 0,
+        };
+        _episodes = episodes;
+        _loading = false;
+      });
+      debugPrint('[API] 详情命中: $kActiveApiBase/api/videos/${widget.dramaId} 集数=${episodes.length}');
     } catch (e) {
-      print('Detail error($kActiveApiBase): $e');
+      debugPrint('Detail error($kActiveApiBase): $e');
       setState(() => _loading = false);
     }
     if (mounted && _loading) {
@@ -456,7 +466,17 @@ class _DetailPageState extends State<DetailPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Image.network(_drama!['cover']),
+                      Image.network(
+                        _drama!['cover']?.toString() ?? '',
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => Container(
+                          height: 220,
+                          color: Colors.grey.shade300,
+                          child: const Center(
+                            child: Icon(Icons.movie, size: 48, color: Colors.grey),
+                          ),
+                        ),
+                      ),
                       Padding(
                         padding: const EdgeInsets.all(16),
                         child: Column(
@@ -507,17 +527,30 @@ class _DetailPageState extends State<DetailPage> {
                               runSpacing: 8,
                               children: _episodes
                                   .map((ep) => ElevatedButton(
-                                        onPressed: () => Navigator.push(
-                                          context,
-                                          MaterialPageRoute(
-                                            builder: (context) => PlayerPage(
-                                              dramaId: widget.dramaId,
-                                              episode: ep,
-                                              epPlaySrcs: _drama!['epPlaySrcs'],
-                                              dramaTitle: _drama!['title'],
+                                        onPressed: () {
+                                          final Map<String, dynamic> srcs =
+                                              _drama!['epPlaySrcs'] as Map<String, dynamic>;
+                                          final String? url = srcs[ep.toString()] as String?;
+                                          if (url == null || url.isEmpty) {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              const SnackBar(
+                                                content: Text('该站点未给未登录用户下发播放地址，暂时无法播放'),
+                                              ),
+                                            );
+                                            return;
+                                          }
+                                          Navigator.push(
+                                            context,
+                                            MaterialPageRoute(
+                                              builder: (context) => PlayerPage(
+                                                dramaId: widget.dramaId,
+                                                episode: ep,
+                                                epPlaySrcs: srcs,
+                                                dramaTitle: _drama!['title'].toString(),
+                                              ),
                                             ),
-                                          ),
-                                        ),
+                                          );
+                                        },
                                         child: Text('第$ep集'),
                                       ))
                                   .toList(),
@@ -553,6 +586,7 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> {
   VideoPlayerController? _controller;
   bool _loading = true;
+  String? _error;
   Timer? _timer;
 
   @override
@@ -564,23 +598,32 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _initPlayer() async {
     final videoUrl = widget.epPlaySrcs[widget.episode.toString()] as String?;
-    if (videoUrl == null) {
-      setState(() => _loading = false);
+    if (videoUrl == null || videoUrl.isEmpty) {
+      setState(() {
+        _error = '没有拿到这一集的播放地址';
+        _loading = false;
+      });
       return;
     }
 
-    _controller = VideoPlayerController.networkUrl(Uri.parse(videoUrl));
-    await _controller!.initialize();
-    await _controller!.play();
+    try {
+      _controller = VideoPlayerController.networkUrl(Uri.parse(videoUrl));
+      await _controller!.initialize();
+      await _controller!.play();
 
-    // 恢复上次进度
-    final prefs = await SharedPreferences.getInstance();
-    final savedTime = prefs.getDouble('progress_${widget.dramaId}_${widget.episode}');
-    if (savedTime != null && savedTime > 0) {
-      _controller!.seekTo(Duration(seconds: savedTime.toInt()));
+      // 恢复上次进度
+      final prefs = await SharedPreferences.getInstance();
+      final savedTime = prefs.getDouble('progress_${widget.dramaId}_${widget.episode}');
+      if (savedTime != null && savedTime > 0) {
+        await _controller!.seekTo(Duration(seconds: savedTime.toInt()));
+      }
+    } catch (e) {
+      debugPrint('Player error($videoUrl): $e');
+      _controller = null;
+      _error = '视频加载失败：$e';
     }
 
-    setState(() => _loading = false);
+    if (mounted) setState(() => _loading = false);
   }
 
   void _startProgressTimer() {
@@ -618,7 +661,14 @@ class _PlayerPageState extends State<PlayerPage> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : Column(
+          : (_error != null || _controller == null)
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(_error ?? '播放器未就绪', textAlign: TextAlign.center),
+                  ),
+                )
+              : Column(
               children: [
                 AspectRatio(
                   aspectRatio: _controller!.value.aspectRatio,
