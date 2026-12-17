@@ -1,0 +1,131 @@
+name: Build Android APK
+
+# 手动触发（可临时覆盖接口地址）或推送到 main 时自动构建未加固的 release APK。
+# 接口地址来源优先级：本次手动输入的 api_base > 仓库 Secret API_BASE > 代码内置域名。
+on:
+  workflow_dispatch:
+    inputs:
+      api_base:
+        description: '接口基址，例如 https://your.api（留空则用 Secret API_BASE）'
+        required: false
+        default: ''
+      split_abi:
+        description: '按 CPU 架构拆分出多个体积更小的 APK'
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      API_BASE_INPUT: ${{ inputs.api_base }}
+      API_BASE_SECRET: ${{ secrets.API_BASE }}
+      SPLIT_ABI: ${{ inputs.split_abi }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: 安装 Flutter 3.24.5
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+
+      - name: 缓存 Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: 解析接口基址
+        id: api
+        run: |
+          set -euo pipefail
+          BASE="${API_BASE_INPUT:-$API_BASE_SECRET}"
+          BASE="${BASE#"${BASE%%[![:space:]]*}"}"   # 先去前导空格
+          BASE="${BASE%"${BASE##*[![:space:]]}"}"   # 再去尾随空格
+          while [ "${BASE%/}" != "$BASE" ]; do     # 去掉全部尾部斜杠，否则会拼出 //api/videos
+            BASE="${BASE%/}"
+          done
+          if [ -z "$BASE" ]; then
+            echo "::warning::未提供接口地址（Secret API_BASE 与手动输入都为空），本次 APK 会回落到代码内置的两个旧域名，首页大概率为空。"
+            echo "has_base=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "本次注入的接口基址：$BASE"
+            echo "has_base=yes" >> "$GITHUB_OUTPUT"
+          fi
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+
+      - name: 打印工具链版本
+        run: |
+          flutter --version
+          java -version
+          dart --version
+
+      - name: flutter pub get
+        run: flutter pub get
+
+      - name: 修正 Gradle 下载源并赋权
+        run: |
+          set -euo pipefail
+          f=android/gradle/wrapper/gradle-wrapper.properties
+          # 仓库里的 wrapper 指向腾讯云镜像，在海外 runner 上可能很慢，这里临时切回官方源（不修改仓库文件）
+          if grep -q 'mirrors.cloud.tencent.com' "$f"; then
+            sed -i -E 's#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-8.3-all.zip#' "$f"
+          fi
+          grep distributionUrl "$f"
+          if [ -f android/gradlew ]; then chmod +x android/gradlew; fi
+
+      - name: 构建 release APK
+        env:
+          BASE: ${{ steps.api.outputs.base }}
+        run: |
+          set -euo pipefail
+          args=(--release)
+          if [ -n "${BASE}" ]; then
+            args+=("--dart-define=API_BASE=${BASE}")
+          fi
+          if [ "${SPLIT_ABI}" = "true" ]; then
+            args+=(--split-per-abi)
+          fi
+          echo "flutter build apk ${args[*]}"
+          flutter build apk "${args[@]}"
+          ls -lh build/app/outputs/flutter-apk/
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: huangguo-apk
+          path: build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 写入构建摘要
+        if: always()
+        run: |
+          {
+            echo "### 黄果短剧 VIP · Android 构建结果"
+            echo ""
+            echo "- 提交：\`${GITHUB_SHA:0:7}\`"
+            echo "- 接口基址：\`${{ steps.api.outputs.base }}\`（为空表示沿用代码内置域名）"
+            echo "- 拆分 ABI：\`${SPLIT_ABI}\`"
+            echo ""
+            echo "构建产物见本次运行的 Artifacts（huangguo-apk，保留 30 天）。"
+          } >> "$GITHUB_STEP_SUMMARY"
