@@ -15,6 +15,10 @@ List<String> get kApiBases => <String>[
       'https://ctb09.ir95e08v.cc',
     ];
 
+// 列表请求里实际通的那个基址。详情页、后续请求都用它，不能再用 kApiBases.first
+// ——第一个内置域名可能不通或证书不匹配，会直接 HandshakeException。
+String kActiveApiBase = kApiBases.first;
+
 void main() {
   // 启动首行日志：用来确认本次构建实际生效的接口地址。
   // 白屏时先看这里——若显示"未注入"且地址是下面两个内置域名，说明 --dart-define 没带上。
@@ -106,6 +110,8 @@ class _HomePageState extends State<HomePage> {
           if (data['status'] == 1 && data['data'] != null) {
             final items = data['data']['items'] as List<dynamic>?;
             if (items != null) {
+              kActiveApiBase = apiBase;
+              debugPrint('[API] 列表命中基址: $apiBase');
               setState(() {
                 _dramas.clear();
                 for (final item in items) {
@@ -387,7 +393,7 @@ class _DetailPageState extends State<DetailPage> {
 
     try {
       final response = await http.get(
-        Uri.parse('${kApiBases.first}/video/${widget.dramaId}/'),
+        Uri.parse('$kActiveApiBase/video/${widget.dramaId}/'),
         headers: {
           'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15',
         },
@@ -428,7 +434,10 @@ class _DetailPageState extends State<DetailPage> {
         }
       }
     } catch (e) {
-      print('Detail error: $e');
+      print('Detail error($kActiveApiBase): $e');
+      setState(() => _loading = false);
+    }
+    if (mounted && _loading) {
       setState(() => _loading = false);
     }
   }
