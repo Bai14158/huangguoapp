@@ -7,3 +7,18 @@ allprojects {
         mavenCentral()
     }
 }
+
+// 把 Gradle 的构建输出统一放到工程根目录的 build/ 下。
+// flutter build 会去 <工程根>/build/app/outputs/flutter-apk/ 找 APK，缺了这几行产物就会落在
+// android/app/build/ 里，导致 "Gradle build failed to produce an .apk file"。
+rootProject.buildDir = "../build"
+subprojects {
+    project.buildDir = "${rootProject.buildDir}/${project.name}"
+}
+subprojects {
+    project.evaluationDependsOn(":app")
+}
+
+tasks.register("clean", Delete) {
+    delete rootProject.buildDir
+}
